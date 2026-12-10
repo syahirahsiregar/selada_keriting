@@ -3475,3 +3475,26 @@ body.light-mode .cnn-conclusion p {
     }
 
 }
+
+/* =====================================================
+   STATUS KONEKSI FIREBASE
+===================================================== */
+#statusFirebase {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+}
+
+#statusFirebase.firebase-connected {
+    color: #91d66b;
+    border-color: #3d8b40;
+}
+
+#statusFirebase.firebase-error {
+    color: #ff8b8b;
+    border-color: #b83232;
+}
+
+#statusFirebase.firebase-loading {
+    color: #e6c56d;
+}

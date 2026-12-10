@@ -1,7 +1,67 @@
 // ==========================================================
 // SELADADAR - SMART FARMING SELADA
-// SCRIPT.JS
+// SCRIPT.JS (FIREBASE REALTIME + RIWAYAT PER 10 MENIT)
 // ==========================================================
+
+import { initializeApp } from "https://www.gstatic.com/firebasejs/11.0.2/firebase-app.js";
+import {
+    getDatabase,
+    ref,
+    onValue,
+    set,
+    update,
+    push,
+    query,
+    limitToLast
+} from "https://www.gstatic.com/firebasejs/11.0.2/firebase-database.js";
+
+
+// ==========================================================
+// 0. KONFIGURASI & KONEKSI FIREBASE
+// ==========================================================
+
+const firebaseConfig = {
+    apiKey: "ISI_API_KEY_DARI_FIREBASE_CONSOLE",
+    authDomain: "fir-mikrokontroler.firebaseapp.com",
+    databaseURL: "https://fir-mikrokontroler-default-rtdb.asia-southeast1.firebasedatabase.app/",
+    projectId: "fir-mikrokontroler",
+    storageBucket: "fir-mikrokontroler.firebasestorage.app",
+    messagingSenderId: "ISI_MESSAGING_SENDER_ID",
+    appId: "ISI_APP_ID"
+};
+
+const app = initializeApp(firebaseConfig);
+const db = getDatabase(app);
+let firebaseTerhubung = false;
+
+function perbaruiStatusBadgeFirebase(terhubung, pesanKustom = null) {
+    firebaseTerhubung = terhubung;
+    const statusBadge = document.getElementById("statusFirebase");
+    if (!statusBadge) return;
+
+    statusBadge.classList.remove("firebase-connected", "firebase-error", "firebase-loading");
+
+    if (pesanKustom) {
+        statusBadge.textContent = pesanKustom;
+        statusBadge.classList.add("firebase-error");
+        return;
+    }
+
+    if (terhubung) {
+        statusBadge.textContent = "🟢 Terhubung Firebase";
+        statusBadge.classList.add("firebase-connected");
+    } else {
+        statusBadge.textContent = "🔴 Terputus dari Firebase";
+        statusBadge.classList.add("firebase-error");
+    }
+}
+
+// Pantau status koneksi internet/server ke Firebase secara real-time
+const connectedRef = ref(db, ".info/connected");
+onValue(connectedRef, (snapshot) => {
+    const isConnected = snapshot.val() === true;
+    perbaruiStatusBadgeFirebase(isConnected);
+});
 
 
 // ==========================================================
@@ -273,7 +333,13 @@ if (tanggalTanam) {
 
     tanggalTanam.addEventListener(
         "change",
-        hitungUmurTanaman
+        function () {
+            hitungUmurTanaman();
+            if (firebaseTerhubung && this.value) {
+                set(ref(db, "pengaturan/tanggalTanam"), this.value)
+                    .catch(err => console.error("Gagal menyimpan tanggal tanam:", err));
+            }
+        }
     );
 
     hitungUmurTanaman();
@@ -369,7 +435,7 @@ function buatGrafik(
 
 
 // ==========================================================
-// 6. GRAFIK DASHBOARD
+// 6. GRAFIK DASHBOARD & PENGATURAN RIWAYAT 10 MENIT
 // ==========================================================
 
 const grafikDashboard = {
@@ -403,11 +469,20 @@ const PERSISTED_SENSOR_HISTORY_LIMIT = 500;
 const PERSISTED_CNN_HISTORY_LIMIT = 250;
 const SENSOR_HISTORY_STORAGE_KEY = "seladadar-sensor-history";
 const CNN_HISTORY_STORAGE_KEY = "seladadar-cnn-history";
+
+// Interval pencatatan riwayat: 10 menit (600.000 milidetik)
+const HISTORY_LOG_INTERVAL_MS = 10 * 60 * 1000;
+
 const realtimeHistory = [];
 const realtimeChartHistory = [];
 let sensorHistory = bacaRiwayatTersimpan(SENSOR_HISTORY_STORAGE_KEY);
 let cnnHistory = bacaRiwayatTersimpan(CNN_HISTORY_STORAGE_KEY);
 let activeHistoryType = "sensor";
+
+// Ambil timestamp terakhir dari riwayat yang sudah tersimpan agar tidak dobel saat reload
+let waktuTerakhirCatatHistory = sensorHistory.length > 0
+    ? new Date(sensorHistory[sensorHistory.length - 1].timestamp).getTime()
+    : 0;
 
 function bacaRiwayatTersimpan(key) {
     try {
@@ -512,6 +587,32 @@ function statusPembacaanSensor() {
     return warning ? "Peringatan" : "Normal";
 }
 
+// Fungsi khusus menyimpan ke tab History setiap 10 menit (lokal + Firebase)
+function catatRiwayatPer10Menit(entry) {
+    const sekarangMs = Date.now();
+    const selisihMs = sekarangMs - waktuTerakhirCatatHistory;
+
+    if (selisihMs < HISTORY_LOG_INTERVAL_MS) {
+        return; // Belum genap 10 menit dari catatan terakhir
+    }
+
+    waktuTerakhirCatatHistory = sekarangMs;
+
+    sensorHistory.push(entry);
+    if (sensorHistory.length > PERSISTED_SENSOR_HISTORY_LIMIT) {
+        sensorHistory.shift();
+    }
+    simpanRiwayat(SENSOR_HISTORY_STORAGE_KEY, sensorHistory);
+    renderHistory();
+
+    // Simpan juga ke Firebase Realtime Database pada node /history/sensor
+    if (firebaseTerhubung) {
+        push(ref(db, "history/sensor"), entry)
+            .then(() => console.log("Riwayat sensor 10 menit tersimpan ke Firebase:", entry.timestamp))
+            .catch(err => console.error("Gagal menyimpan riwayat 10 menit ke Firebase:", err));
+    }
+}
+
 function tambahPembacaanRealTime() {
     const entry = {
         timestamp: new Date().toISOString(),
@@ -521,10 +622,11 @@ function tambahPembacaanRealTime() {
         pompa: pompaMenyala ? "ON" : "OFF",
         status: statusPembacaanSensor()
     };
-    sensorHistory.push(entry);
-    if (sensorHistory.length > PERSISTED_SENSOR_HISTORY_LIMIT) sensorHistory.shift();
-    simpanRiwayat(SENSOR_HISTORY_STORAGE_KEY, sensorHistory);
-    renderHistory();
+
+    // 1. Cek apakah sudah waktunya mencatat ke Riwayat (per 10 menit)
+    catatRiwayatPer10Menit(entry);
+
+    // 2. Selalu perbarui tabel & grafik live di menu Data Real-time
     realtimeHistory.push(entry);
     if (realtimeHistory.length > REALTIME_HISTORY_LIMIT) realtimeHistory.shift();
     realtimeChartHistory.push(entry);
@@ -587,7 +689,7 @@ function renderPembacaanRealTime() {
 
 const historyColumns = {
     sensor: [
-        ["timestamp", "Waktu"],
+        ["timestamp", "Waktu (Interval 10 Menit)"],
         ["kelembapanTanah", "Soil (%)"],
         ["suhu", "Suhu (°C)"],
         ["kelembapanUdara", "Kelembapan (%)"],
@@ -618,7 +720,11 @@ function renderHistory() {
         String(entry[key] ?? "").toLocaleLowerCase("id-ID").includes(query)
     ));
 
-    if (count) count.textContent = `${filteredEntries.length} dari ${entries.length} data.`;
+    if (count) {
+        count.textContent = activeHistoryType === "sensor"
+            ? `${filteredEntries.length} dari ${entries.length} data (dicatat otomatis per 10 menit).`
+            : `${filteredEntries.length} dari ${entries.length} data.`;
+    }
     if (panel && activeTab) panel.setAttribute("aria-labelledby", activeTab.id);
 
     head.replaceChildren();
@@ -700,7 +806,12 @@ document.getElementById("historyDelete")?.addEventListener("click", () => {
     let saved;
     if (activeHistoryType === "sensor") {
         sensorHistory = [];
+        waktuTerakhirCatatHistory = 0;
         saved = simpanRiwayat(SENSOR_HISTORY_STORAGE_KEY, sensorHistory);
+        if (firebaseTerhubung) {
+            set(ref(db, "history/sensor"), null)
+                .catch(err => console.error("Gagal menghapus riwayat Firebase:", err));
+        }
     } else {
         cnnHistory = [];
         saved = simpanRiwayat(CNN_HISTORY_STORAGE_KEY, cnnHistory);
@@ -838,7 +949,7 @@ function updateSensorData(data) {
             if (element) {
 
                 element.innerHTML =
-                    nilai +
+                    nilai.toFixed(1) +
                     ' <small>%</small>';
 
             }
@@ -1035,17 +1146,27 @@ function updateTampilanPompa() {
 
 
 // ==========================================================
-// 14. SET POMPA
+// 14. SET POMPA (TERHUBUNG KE FIREBASE)
 // ==========================================================
 
 function setPompa(
-    statusBaru
+    statusBaru,
+    kirimKeFirebase = true
 ) {
 
-    pompaMenyala =
-        Boolean(statusBaru);
+    const statusBoolean = Boolean(statusBaru);
+    const berubah = pompaMenyala !== statusBoolean;
+
+    pompaMenyala = statusBoolean;
 
     updateTampilanPompa();
+
+    if (kirimKeFirebase && berubah && firebaseTerhubung) {
+        update(ref(db, "kontrol"), {
+            pompa: statusBoolean ? 1 : 0,
+            statusPompa: statusBoolean ? "ON" : "OFF"
+        }).catch(err => console.error("Gagal memperbarui status pompa ke Firebase:", err));
+    }
 
 }
 
@@ -1080,7 +1201,7 @@ function updateKelembapanTanah(
     if (tampilan) {
 
         tampilan.innerHTML =
-            nilai +
+            nilai.toFixed(1) +
             ' <small>%</small>';
 
     }
@@ -1836,16 +1957,26 @@ if (btnRefreshLSTM) {
                 return;
             }
 
-            if (emptyNote) {
+            if (firebaseTerhubung) {
+                update(ref(db, "lstm/request"), {
+                    umurHST: age,
+                    suhu: sensorData.suhu,
+                    kelembapanUdara: sensorData.kelembapanUdara,
+                    kelembapanTanah: sensorData.kelembapanTanah,
+                    requestedAt: new Date().toISOString()
+                }).then(() => {
+                    if (emptyNote) {
+                        emptyNote.textContent = "Permintaan prediksi LSTM telah dikirim ke Firebase. Menunggu hasil model...";
+                    }
+                }).catch(err => {
+                    console.error("Gagal mengirim permintaan prediksi LSTM:", err);
+                });
+            } else if (emptyNote) {
                 emptyNote.textContent = lstmPredictionData
-                    ? "Data prediksi terakhir ditampilkan. Model/backend belum menyediakan permintaan prediksi baru."
-                    : "Prediksi belum tersedia: hubungkan model LSTM/backend untuk memproses data sensor.";
+                    ? "Data prediksi terakhir ditampilkan. Firebase sedang terputus."
+                    : "Prediksi belum tersedia: pastikan Firebase terhubung.";
             }
             renderGrafikKematanganLSTM();
-            console.log(
-                "Permintaan prediksi LSTM ditampilkan; backend model belum terhubung."
-            );
-
         }
     );
 
@@ -2319,9 +2450,115 @@ window.addEventListener("resize", gambarGrafikKematangan);
 
 
 // ==========================================================
+// 24. LISTENER DATA REAL-TIME & RIWAYAT DARI FIREBASE
+// ==========================================================
+
+// Muat riwayat 10 menit yang tersimpan di Firebase saat halaman dibuka
+const historyFirebaseRef = query(ref(db, "history/sensor"), limitToLast(PERSISTED_SENSOR_HISTORY_LIMIT));
+onValue(historyFirebaseRef, (snapshot) => {
+    const dataHistory = snapshot.val();
+    if (!dataHistory) return;
+
+    const listHistory = Object.values(dataHistory).filter(item => item && item.timestamp);
+    if (listHistory.length > 0) {
+        sensorHistory = listHistory;
+        waktuTerakhirCatatHistory = new Date(listHistory[listHistory.length - 1].timestamp).getTime();
+        simpanRiwayat(SENSOR_HISTORY_STORAGE_KEY, sensorHistory);
+        renderHistory();
+    }
+});
+
+// Fungsi pembantu untuk mencari nilai angka dari berbagai kemungkinan nama key & nested folder
+function cariNilaiSensor(obj, daftarKey) {
+    if (!obj || typeof obj !== "object") return undefined;
+
+    const keysLower = {};
+    for (const k of Object.keys(obj)) {
+        keysLower[k.toLowerCase()] = obj[k];
+    }
+
+    for (const target of daftarKey) {
+        const val = keysLower[target.toLowerCase()];
+        if (val !== undefined && val !== null && typeof val !== "object" && !isNaN(Number(val))) {
+            return Number(val);
+        }
+    }
+
+    for (const k of Object.keys(obj)) {
+        if (typeof obj[k] === "object" && obj[k] !== null && !Array.isArray(obj[k])) {
+            if (["lstm", "prediksi", "pengaturan", "kontrol", "request", "history"].includes(k.toLowerCase())) {
+                continue;
+            }
+            const hasilNested = cariNilaiSensor(obj[k], daftarKey);
+            if (hasilNested !== undefined) return hasilNested;
+        }
+    }
+
+    return undefined;
+}
+
+const rootRef = ref(db, "/");
+
+onValue(rootRef, (snapshot) => {
+    const val = snapshot.val();
+    if (!val) return;
+
+    // 1. Cari data suhu, kelembapan udara, dan kelembapan tanah
+    const suhuTerbaca = cariNilaiSensor(val, [
+        "suhu", "temperature", "temp", "suhu_udara", "suhuudara", "t"
+    ]);
+
+    const udaraTerbaca = cariNilaiSensor(val, [
+        "kelembapanudara", "kelembabanudara", "kelembapan_udara", "kelembaban_udara",
+        "kelembapan", "kelembaban", "humidity", "humid", "hum", "rh", "h"
+    ]);
+
+    const tanahTerbaca = cariNilaiSensor(val, [
+        "kelembapantanah", "kelembabantanah", "kelembapan_tanah", "kelembaban_tanah",
+        "soilmoisture", "soil_moisture", "moisture", "tanah", "soil", "sm"
+    ]);
+
+    if (suhuTerbaca !== undefined || udaraTerbaca !== undefined || tanahTerbaca !== undefined) {
+        updateSensorData({
+            suhu: suhuTerbaca,
+            kelembapanUdara: udaraTerbaca,
+            kelembapanTanah: tanahTerbaca
+        });
+    }
+
+    // 2. Sinkronkan status pompa jika dikirim dari Firebase (/kontrol/pompa atau /pompa)
+    const sumberKontrol = val.kontrol || val;
+    if (sumberKontrol.pompa !== undefined) {
+        const statusPompaFirebase = sumberKontrol.pompa === true ||
+            sumberKontrol.pompa === 1 ||
+            String(sumberKontrol.pompa).toUpperCase() === "ON" ||
+            String(sumberKontrol.pompa).toUpperCase() === "NYALA";
+        setPompa(statusPompaFirebase, false);
+    }
+
+    // 3. Sinkronkan tanggal tanam jika tersimpan di Firebase
+    if (val.pengaturan?.tanggalTanam && tanggalTanam && !tanggalTanam.value) {
+        tanggalTanam.value = val.pengaturan.tanggalTanam;
+        hitungUmurTanaman();
+        sinkronkanUmurLSTM();
+    }
+
+    // 4. Sinkronkan hasil prediksi LSTM jika tersedia di node /lstm atau /prediksi
+    const sumberLSTM = val.lstm || val.prediksi;
+    if (sumberLSTM && Array.isArray(sumberLSTM.predictions)) {
+        updateLSTMData(sumberLSTM);
+    }
+
+}, (error) => {
+    console.error("Gagal membaca data dari Firebase:", error);
+    perbaruiStatusBadgeFirebase(false, "🔴 Error Akses Firebase");
+});
+
+
+// ==========================================================
 // SELESAI
 // ==========================================================
 
 console.log(
-    "SeladaDar Script berhasil dimuat."
+    "SeladaDar Script berhasil dimuat & terhubung ke Firebase."
 );
